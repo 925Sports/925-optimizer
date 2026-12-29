@@ -2350,6 +2350,7 @@
                     pp: './data/prizepicks-cbb.csv',
                     ppRemote: 'https://raw.githubusercontent.com/925Sports/prop-data/main/prizepicks-cbb.csv',
                     ppSheet: 'https://docs.google.com/spreadsheets/d/e/2PACX-1vQx_BIRvb4w8yfASiJAmasowTnHHrHZQbKyQ6G-Nc7t1Igzx1IH-SLiOizclSV8zgThZ9qMbu7fKclo/pub?gid=0&single=true&output=csv',
+                    liveFirst: true,
                     logs: ''  // No game logs for CBB yet
                 }
             };
@@ -2460,7 +2461,7 @@
                     dataStore.cfb.allData = normalizeFootballRows(raw);
                 }
                 if (soccerRes.status === 'fulfilled') dataStore.soccer.allData = Papa.parse(soccerRes.value, { header: true, skipEmptyLines: true }).data;
-                if (cbbRes.status === 'fulfilled') dataStore.cbb.allData = Papa.parse(cbbRes.value, { header: true, skipEmptyLines: true }).data;
+                if (cbbRes.status === 'fulfilled') dataStore.cbb.allData = fillMissingScheduledAt(parseBasketballCsv(cbbRes.value), 'cbb');
 
                 // Ensure odds type defaults to Standard on load
                 ['nba', 'wnba', 'mlb', 'nfl', 'cfb', 'soccer', 'cbb'].forEach(s => {
