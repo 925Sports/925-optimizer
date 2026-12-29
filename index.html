@@ -2052,6 +2052,143 @@
             }
         }
 
+        // ==================== NBA / CBB DATE & TIME NORMALIZATION ====================
+        // PP+CD has two "Date" columns. PapaParse keeps the first as "Date" and renames
+        // the second "Date_1"; the second is often blank. Read by position so "Date" is
+        // the first non-blank Date value, and keep "Date_1" exactly as PapaParse names it.
+        function parseBasketballCsv(text) {
+            const table = Papa.parse(String(text || ''), { header: false, skipEmptyLines: true }).data || [];
+            if (!table.length) return [];
+            const headers = table[0].map(h => String(h == null ? '' : h).replace(/^\uFEFF/, '').trim());
+            const seen = {};
+            const keys = headers.map(h => {
+                if (!h) return '';
+                if (seen[h] === undefined) { seen[h] = 0; return h; }
+                seen[h] += 1;
+                return h + '_' + seen[h];
+            });
+            const dateIdx = headers.map((h, i) => h === 'Date' ? i : -1).filter(i => i >= 0);
+            const out = [];
+            for (let r = 1; r < table.length; r++) {
+                const cells = table[r] || [];
+                const obj = {};
+                keys.forEach((k, i) => {
+                    if (!k || headers[i] === 'Date') return;
+                    obj[k] = cells[i] == null ? '' : cells[i];
+                });
+                if (dateIdx.length) {
+                    let v = '';
+                    for (const i of dateIdx) {
+                        const c = cells[i] == null ? '' : String(cells[i]);
+                        if (c.trim()) { v = c; break; }
+                    }
+                    obj['Date'] = v;
+                    // Keep the later Date column under PapaParse's name for compatibility.
+                    for (let n = 1; n < dateIdx.length; n++) {
+                        const c = cells[dateIdx[n]];
+                        obj['Date_' + n] = c == null ? '' : c;
+                    }
+                }
+                out.push(obj);
+            }
+            return out;
+        }
+
+        // Convert a wall-clock time in a named time zone to an ISO UTC string.
+        function zonedWallTimeToIso(y, mo, d, hh, mi, ss, timeZone) {
+            const wanted = Date.UTC(y, mo - 1, d, hh, mi, ss);
+            let guess = wanted;
+            const fmt = new Intl.DateTimeFormat('en-US', { timeZone, hourCycle: 'h23', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit' });
+            for (let i = 0; i < 3; i++) {
+                const parts = {};
+                fmt.formatToParts(new Date(guess)).forEach(p => { parts[p.type] = p.value; });
+                const shown = Date.UTC(+parts.year, +parts.month - 1, +parts.day, +parts.hour % 24, +parts.minute, +parts.second);
+                const diff = wanted - shown;
+                if (!diff) break;
+                guess += diff;
+            }
+            return new Date(guess).toISOString().replace('.000Z', 'Z');
+        }
+
+        // NBA "Game Start Time" is Eastern time (verified: matches Scheduled At on every
+        // row that has both). Returns ISO UTC, or '' if there is no time part.
+        function nbaGameStartToIso(value) {
+            const m = String(value || '').trim().match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})[ T]+(\d{1,2}):(\d{2})(?::(\d{2}))?\s*(AM|PM)?$/i);
+            if (!m) return '';
+            let hh = +m[4];
+            const ap = (m[7] || '').toUpperCase();
+            if (ap === 'PM' && hh < 12) hh += 12;
+            if (ap === 'AM' && hh === 12) hh = 0;
+            try {
+                return zonedWallTimeToIso(+m[3], +m[1], +m[2], hh, +m[5], +(m[6] || 0), 'America/New_York');
+            } catch (e) {
+                return '';
+            }
+        }
+
+        function isValidIsoTime(v) {
+            const s = String(v || '').trim();
+            return !!s && !isNaN(new Date(s).getTime());
+        }
+
+        // Fill missing "Scheduled At" so the player popup can show the start time.
+        // Order: the row's own NBA Game Start Time (Eastern), then another row for the
+        // same team and date, then (combo props like "CHA/ORL") the teams named there.
+        // "Start Time (CST)" is not used: in the live sheet it runs about 5.4 hours early.
+        function fillMissingScheduledAt(rows, sport) {
+            if (!Array.isArray(rows) || !rows.length) return rows;
+            const byTeamDate = new Map();
+            const add = (team, date, iso) => {
+                const t = String(team || '').trim().toUpperCase();
+                if (!t || t.includes('/')) return;
+                const k = t + '|' + String(date || '').trim();
+                if (!byTeamDate.has(k)) byTeamDate.set(k, new Set());
+                byTeamDate.get(k).add(iso);
+            };
+            rows.forEach(row => {
+                const sched = String(row['Scheduled At'] || '').trim();
+                if (isValidIsoTime(sched)) {
+                    const iso = new Date(sched).toISOString().replace('.000Z', 'Z');
+                    add(row.Team, row['Date'], iso);
+                    return;
+                }
+                if (sport === 'nba') {
+                    const iso = nbaGameStartToIso(row['Game Start Time']);
+                    if (iso) {
+                        row['Scheduled At'] = iso;
+                        row._scheduledAtSource = 'gameStartTime';
+                        add(row.Team, row['Date'], iso);
+                    }
+                }
+            });
+            const only = set => (set && set.size === 1) ? Array.from(set)[0] : '';
+            rows.forEach(row => {
+                if (isValidIsoTime(row['Scheduled At'])) return;
+                const date = String(row['Date'] || '').trim();
+                const team = String(row.Team || '').trim().toUpperCase();
+                let iso = only(byTeamDate.get(team + '|' + date));
+                if (!iso && team.includes('/')) {
+                    const found = new Set();
+                    team.split('/').forEach(p => {
+                        const v = only(byTeamDate.get(p.trim() + '|' + date));
+                        if (v) found.add(v);
+                    });
+                    iso = only(found);
+                }
+                if (iso) {
+                    row['Scheduled At'] = iso;
+                    row._scheduledAtSource = 'sameTeam';
+                }
+            });
+            return rows;
+        }
+
+        function formatScheduledAt(row) {
+            const raw = row && row['Scheduled At'];
+            if (!isValidIsoTime(raw)) return '';
+            return new Date(raw).toLocaleString([], { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' });
+        }
+
         // ==================== LIVE SHEET LOADING (NBA / CBB) ====================
         // NBA and CBB read the live published PP+CD Google Sheet first, so members see
         // the newest lines. If the sheet is slow, fails, or returns something that is
@@ -2311,7 +2448,7 @@
 
                 const [nbaRes, wnbaRes, mlbRes, nflRes, cfbRes, soccerRes, cbbRes] = results;
 
-                if (nbaRes.status === 'fulfilled') dataStore.nba.allData = Papa.parse(nbaRes.value, { header: true, skipEmptyLines: true }).data;
+                if (nbaRes.status === 'fulfilled') dataStore.nba.allData = fillMissingScheduledAt(parseBasketballCsv(nbaRes.value), 'nba');
                 if (wnbaRes.status === 'fulfilled') dataStore.wnba.allData = Papa.parse(wnbaRes.value, { header: true, skipEmptyLines: true }).data;
                 if (mlbRes.status === 'fulfilled') dataStore.mlb.allData = Papa.parse(mlbRes.value, { header: true, skipEmptyLines: true }).data;
                 if (nflRes.status === 'fulfilled') {
@@ -4264,7 +4401,7 @@
             document.getElementById('popupHeadshot').src = row['Headshot URL'] || row['Player Image'] || 'https://via.placeholder.com/64?text=?';
             document.getElementById('popupTeamPos').innerHTML = `${row.Team || ''} ${row.Position ? '• ' + row.Position : ''}`;
             document.getElementById('popupGame').innerHTML = row['Game Short Title'] || row.Game || (row.Opp ? `@ ${row.Opp}` : '');
-            document.getElementById('popupScheduledAt').innerHTML = row['Scheduled At'] ? new Date(row['Scheduled At']).toLocaleString([], {month:'short', day:'numeric', hour:'numeric', minute:'2-digit'}) : '';
+            document.getElementById('popupScheduledAt').innerHTML = formatScheduledAt(row);
 
             // Initial L5 (will be '-' until game logs load in background)
             let l5Avg = '-';
