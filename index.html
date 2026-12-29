@@ -1448,12 +1448,80 @@
          * Prefers exact normalized cache hit, then falls back to fuzzy nameMatches
          * and picks the closest match when multiple candidates exist.
          */
-        function getPlayerLogs(sport, playerName) {
+        // CBB: PrizePicks team codes that differ from the ESPN codes in cbb_game_log.csv.
+        // cbb_team_map.json (DraftKings <-> ESPN) is loaded with the logs and adds more.
+        const CBB_PP_TO_LOG_TEAM = { AFA: 'AF', NW: 'NU', NCST: 'NCSU' };
+
+        function cbbLogTeamCodes(team) {
+            const t = String(team || '').trim().toUpperCase();
+            if (!t) return new Set();
+            const codes = new Set([t]);
+            if (CBB_PP_TO_LOG_TEAM[t]) codes.add(CBB_PP_TO_LOG_TEAM[t]);
+            const store = dataStore.cbb || {};
+            const map = store.cbbTeamMap;
+            if (map) {
+                const dk = map.dk_to_espn || {};
+                const espn = map.espn_to_dk || {};
+                if (dk[t]) codes.add(String(dk[t]).toUpperCase());
+                if (espn[t]) codes.add(String(espn[t]).toUpperCase());
+                Object.keys(dk).forEach(k => { if (String(dk[k]).toUpperCase() === t) codes.add(k.toUpperCase()); });
+                Object.keys(espn).forEach(k => { if (String(espn[k]).toUpperCase() === t) codes.add(k.toUpperCase()); });
+            }
+            return codes;
+        }
+
+        // Keep only logs for the player's team. If the team code can't be matched at all,
+        // fall back to the name match only when every matched log is from one team.
+        function filterCbbLogsByTeam(logs, team) {
+            if (!logs || !logs.length) return logs || [];
+            const codes = cbbLogTeamCodes(team);
+            if (codes.size) {
+                const same = logs.filter(l => codes.has(String(l.TEAM || '').trim().toUpperCase()));
+                if (same.length) return same;
+            }
+            const teams = new Set(logs.map(l => String(l.TEAM || '').trim().toUpperCase()));
+            return teams.size <= 1 ? logs : [];
+        }
+
+        function getPlayerLogs(sport, playerName, team) {
             const store = dataStore[sport];
             if (!store || !store.gameLogs || !store.gameLogs.length) return [];
 
             const normTarget = normalizeName(playerName);
             if (!normTarget) return [];
+
+            if (sport === 'cbb') {
+                if (!store.cbbLogIndex) {
+                    store.cbbLogIndex = new Map();
+                    store.gameLogs.forEach(log => {
+                        const n = normalizeName(log.PLAYER || log['Player Name'] || '');
+                        if (!n) return;
+                        if (!store.cbbLogIndex.has(n)) store.cbbLogIndex.set(n, []);
+                        store.cbbLogIndex.get(n).push(log);
+                    });
+                }
+                let logs = store.cbbLogIndex.get(normTarget);
+                if (!logs) {
+                    // Fall back to the existing fuzzy matcher, then keep one player only.
+                    const fuzzy = [];
+                    const names = new Set();
+                    store.gameLogs.forEach(log => {
+                        const raw = log.PLAYER || log['Player Name'] || '';
+                        if (raw && nameMatches(raw, playerName)) {
+                            fuzzy.push(log);
+                            names.add(normalizeName(raw));
+                        }
+                    });
+                    if (names.size > 1) {
+                        const exactish = [...names].filter(n => n === normTarget);
+                        const keep = exactish.length === 1 ? exactish[0] : null;
+                        logs = keep ? fuzzy.filter(l => normalizeName(l.PLAYER || '') === keep) : [];
+                    } else {
+                        logs = fuzzy;
+                    }
+                }
+                return filterCbbLogsByTeam(logs, team);
+            }
 
             // Fast path: exact cache
             if (store.playerLogCache && store.playerLogCache.has(normTarget)) {
@@ -1829,7 +1897,7 @@
             const store = dataStore[sport] || dataStore[row._sport];
             if (!store) return null;
             const playerName = row['Player Name'] || '';
-            let logs = getPlayerLogs(sport, playerName);
+            let logs = getPlayerLogs(sport, playerName, row._rawTeam || row.Team);
             if (!logs.length) return null;
             let ppSum = 0, udSum = 0, n = 0;
             logs.slice(0, 20).forEach(log => {
@@ -2368,7 +2436,8 @@
                     ppRemote: 'https://raw.githubusercontent.com/925Sports/prop-data/main/prizepicks-cbb.csv',
                     ppSheet: 'https://docs.google.com/spreadsheets/d/e/2PACX-1vQx_BIRvb4w8yfASiJAmasowTnHHrHZQbKyQ6G-Nc7t1Igzx1IH-SLiOizclSV8zgThZ9qMbu7fKclo/pub?gid=0&single=true&output=csv',
                     liveFirst: true,
-                    logs: ''  // No game logs for CBB yet
+                    // Loaded on demand when a CBB player is opened (925Sports-cbb-dfs-data, updated daily)
+                    logs: 'https://raw.githubusercontent.com/925Sports/925Sports-cbb-dfs-data/main/cbb_game_log.csv'
                 }
             };
 
@@ -2880,14 +2949,22 @@
             if (store.gameLogs && store.gameLogs.length > 0) return; // already loaded
 
             // NFL / CFB / Soccer: no game log CSVs yet — skip network calls
-            if (sport === 'nfl' || sport === 'cfb' || sport === 'soccer' || sport === 'cbb') {
+            if (sport === 'nfl' || sport === 'cfb' || sport === 'soccer') {
                 store.gameLogs = store.gameLogs || [];
                 return;
             }
 
             // NBA prefers the nightly GitHub CSV (includes 2026-27). A local file or the
             // old Sheet (ends June 2026) is only a fallback.
-            const sources = sport === 'nba'
+            if (sport === 'cbb' && !store.cbbTeamMap) {
+                try {
+                    const mapRes = await fetch('https://raw.githubusercontent.com/925Sports/925Sports-cbb-dfs-data/main/cbb_team_map.json', { cache: 'no-store' });
+                    if (mapRes.ok) store.cbbTeamMap = await mapRes.json();
+                } catch (e) { /* built-in CBB team aliases still apply */ }
+            }
+            const sources = sport === 'cbb'
+                ? ['https://raw.githubusercontent.com/925Sports/925Sports-cbb-dfs-data/main/cbb_game_log.csv']
+                : sport === 'nba'
                 ? [
                     'https://raw.githubusercontent.com/925Sports/nba-dfs-data/main/nba_game_log.csv',
                     './data/nba_game_logs.csv',
@@ -2920,7 +2997,13 @@
             if (gameLogText) {
                 store.gameLogs = Papa.parse(gameLogText, { header: true, skipEmptyLines: true }).data;
 
-                if (sport === 'nba') {
+                if (sport === 'cbb') {
+                    store.gameLogs.forEach(log => {
+                        if ((log['3PM'] == null || log['3PM'] === '') && log['3sPM'] != null) log['3PM'] = log['3sPM'];
+                    });
+                    store.cbbLogIndex = null;
+                    console.log('Loaded ' + store.gameLogs.length + ' CBB game logs');
+                } else if (sport === 'nba') {
                     // ESPN abbreviations in the CSV don't match the optimizer's team map.
                     const alias = { GS: 'GSW', NY: 'NYK', NO: 'NOP', SA: 'SAS', UTAH: 'UTA', WSH: 'WAS', PHO: 'PHX', CHO: 'CHA', BRK: 'BKN' };
                     const seasonStart = new Date(2026, 9, 1); // Oct 1, 2026
@@ -3521,7 +3604,7 @@
                     const storeForCache = dataStore[currentSport];
                     filtered.forEach(row => {
                         const playerName = row['Player Name'];
-                        let playerLogs = getPlayerLogs(currentSport, playerName);
+                        let playerLogs = getPlayerLogs(currentSport, playerName, row._rawTeam || row.Team);
                         playerLogs = [...playerLogs].sort((a, b) => new Date(b.gameDate || b['GAME DATE'] || b.date || 0) - new Date(a.gameDate || a['GAME DATE'] || a.date || 0));
                         
                         // FIX for pitcher game logs in table L5/L20: only use actual pitching appearances for pitcher props
@@ -4145,7 +4228,7 @@
                     tr.appendChild(tdPPUD);
 
                     // Calculate L5 and L20 using improved player log matching
-                    let playerLogs = getPlayerLogs(row._sport, row['Player Name'] || '');
+                    let playerLogs = getPlayerLogs(row._sport, row['Player Name'] || '', row._rawTeam || row.Team);
                     // Ensure sorted newest first
                     playerLogs = [...playerLogs].sort((a, b) => new Date(b['GAME DATE'] || b.gameDate || 0) - new Date(a['GAME DATE'] || a.gameDate || 0));
 
@@ -4424,7 +4507,7 @@
             // Initial L5 (will be '-' until game logs load in background)
             let l5Avg = '-';
             let l5HitPct = '-';
-            const logsForL5 = getPlayerLogs(sport, playerName);
+            const logsForL5 = getPlayerLogs(sport, playerName, row._rawTeam || row.Team);
             if (logsForL5.length > 0) {
                 const sortedLogs = [...logsForL5].sort((a, b) => new Date(b.gameDate || b['GAME DATE'] || b.date || 0) - new Date(a.gameDate || a['GAME DATE'] || a.date || 0));
                 const last5 = sortedLogs.slice(0, 5);
@@ -4463,7 +4546,7 @@
                     // Recompute L5 stats now that logs are loaded
                     let newL5Avg = '-';
                     let newL5HitPct = '-';
-                    const freshLogs = getPlayerLogs(sport, playerName);
+                    const freshLogs = getPlayerLogs(sport, playerName, row._rawTeam || row.Team);
                     if (freshLogs.length > 0) {
                         const sorted = [...freshLogs].sort((a, b) => new Date(b.gameDate || b['GAME DATE'] || b.date || 0) - new Date(a.gameDate || a['GAME DATE'] || a.date || 0));
                         const last5Logs = sorted.slice(0, 5);
@@ -5086,7 +5169,7 @@
                 }, 30);
 
             } else if (tab === 'Game Log') {
-                if (sport === 'soccer' || sport === 'nfl' || sport === 'cfb' || sport === 'cbb') {
+                if (sport === 'soccer' || sport === 'nfl' || sport === 'cfb') {
                     const label = sport.toUpperCase();
                     content.innerHTML = `
                         <div style="padding:24px 16px; text-align:center; color:#888; max-width:420px; margin:0 auto;">
@@ -5096,7 +5179,7 @@
                     `;
                     return;
                 }
-                let logs = getPlayerLogs(sport, playerName);
+                let logs = getPlayerLogs(sport, playerName, row._rawTeam || row.Team);
                 logs.sort((a,b) => new Date(b.gameDate || b['GAME DATE'] || b.date || 0) - new Date(a.gameDate || a['GAME DATE'] || a.date || 0));
 
                 // Properly pull pitcher game logs: only include rows that actually contain pitching statistics for this player.
@@ -5188,7 +5271,7 @@
                                 <td style="color:#00ffcc;font-weight:700">${fp}</td>
                                 <td style="font-size:10px;max-width:120px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${summary}</td>
                             </tr>`;
-                        } else if (sport === 'nba') {
+                        } else if (sport === 'nba' || sport === 'cbb') {
                             // Rich NBA Game Log with full columns + proper Opp from MATCH UP
                             const headers = ['MATCH UP','GAME DATE','W/L','MIN','PTS','FG','FG%','3PM/A','3P%','FT','FT%','OREB','DREB','REB','AST','STL','BLK','TOV','PF','+/-','FP'];
                             html = `<h4 style="margin:4px 0 8px;">Recent Game Log (${logs.length} games) — Most Recent First</h4>`;
@@ -5263,7 +5346,7 @@
                 }, 60);
 
             } else if (tab === 'Splits') {
-                if (sport === 'soccer' || sport === 'nfl' || sport === 'cfb' || sport === 'cbb') {
+                if (sport === 'soccer' || sport === 'nfl' || sport === 'cfb') {
                     const label = sport.toUpperCase();
                     content.innerHTML = `
                         <div style="padding:24px 16px; text-align:center; color:#888; max-width:420px; margin:0 auto;">
@@ -5273,9 +5356,9 @@
                     `;
                     return;
                 }
-                if (sport === 'nba') {
+                if (sport === 'nba' || sport === 'cbb') {
                     // ========== FULL RICH NBA SPLITS CHART (matching your original NBA tool + desired image) ==========
-                    let playerLogs = getPlayerLogs(sport, playerName);
+                    let playerLogs = getPlayerLogs(sport, playerName, row._rawTeam || row.Team);
                     playerLogs.sort((a, b) => new Date(b['GAME DATE'] || b.gameDate || b.date || 0) - new Date(a['GAME DATE'] || a.gameDate || a.date || 0));
                     const recentLogs = playerLogs.slice(0, 20);
 
@@ -5449,7 +5532,7 @@
 
                 } else if (sport === 'mlb') {
                     // ========== EXACT MLB SPLITS LOGIC (copied and adapted from MLB code) ==========
-                    let playerLogs = getPlayerLogs(sport, playerName);
+                    let playerLogs = getPlayerLogs(sport, playerName, row._rawTeam || row.Team);
                     
                     // FIX: Use robust isPitchingAppearance for Splits MLB pitcher props
                     const isHitter = !(row.Position || row.Pos || '').toUpperCase().includes('P') && !row['Stat Type'].toLowerCase().includes('pitcher');
@@ -5560,7 +5643,7 @@
 
                 } else {
                     // NBA / WNBA - keep the table-based splits (already improved)
-                    const logs = getPlayerLogs(sport, playerName);
+                    const logs = getPlayerLogs(sport, playerName, row._rawTeam || row.Team);
                     logs.sort((a,b) => new Date(b.gameDate || b['GAME DATE'] || b.date || 0) - new Date(a.gameDate || a['GAME DATE'] || a.date || 0));
 
                     const line = parseFloat(row['Line Score'] || row.Line || 0);
