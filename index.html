@@ -2371,7 +2371,8 @@
                 return;
             }
             const src = info.source === 'live' ? 'Live sheet' : 'Saved copy';
-            el.textContent = sport.toUpperCase() + ' · ' + src + ' · checked ' + formatCentralTime(info.checkedAt);
+            const hid = outlierHidden[sport] && outlierHidden[sport].hidden;
+            el.textContent = sport.toUpperCase() + ' · ' + src + ' · checked ' + formatCentralTime(info.checkedAt) + (hid ? ' · ' + hid + ' outliers hidden' : '');
             el.title = info.source === 'live'
                 ? sport.toUpperCase() + ' lines loaded from the live Google Sheet'
                 : sport.toUpperCase() + ' live sheet unavailable; showing the saved copy';
@@ -2841,6 +2842,170 @@
             });
         }
 
+        // ==================== OUTLIER FILTER ====================
+        // Members should only see plays whose numbers hold up ("show what is correct").
+        // Applied once per sport in prepareSportData(), after de-duplication and the
+        // integer-line adjustment, so cards, tables, the All view, popups, counts and
+        // bet-slip choices all use the filtered list. Re-runs on every page load
+        // (NBA/CBB reload the live sheet each time).
+        //
+        // Standard props are hidden when:
+        //   1. Edge % > 65 or Edge % < 35 (an edge that is too good, or too bad, to be trusted)
+        //   2. |Line Score - Average Line| exceeds BOTH the absolute and the relative limit
+        //      for the stat group (relative gap uses Average Line as the denominator):
+        //        small counts (3PM, 3PA, steals, blocks, Blks+Stls, turnovers, fouls,
+        //          receptions, TDs, shots, goals, saves, hits, strikeouts, ...)   0.5 and 25%
+        //        rebounds, assists, Rebs+Asts, made/attempted FG/FT               1   and 20%
+        //        points, yardage stats                                          1.5 and 15%
+        //        combined point/yard stats (PRA, Pts+Rebs, Pts+Asts, Pass+Rush)  2   and 12%
+        //        fantasy score: 2 and 15% (conservative: wider than the 12% combo rule)
+        //        unmapped stats: 1 and 20% (conservative middle ground)
+        // All odds types are hidden when:
+        //   3. the game has already started (start time <= now)
+        //   4. Injury Status says Out / Inactive / Suspended
+        // Standard props with an Edge % but no Average Line keep their place on the board,
+        // but the edge is treated as unavailable (shown as a dash, sorted last, never highlighted).
+        // Demon/goblin props are alternate lines, so rules 1-2 are not applied to them
+        // (they would hide most of the ladder). Their Edge % compares the alternate line
+        // with the standard market average, so their 54%+ highlight is turned off.
+        const outlierHidden = {}; // sport -> { hidden, reasons: {reason: count}, edgeUnavailable, demonGoblinHighlightOff }
+
+        function outlierNum(v) {
+            if (v == null) return null;
+            const s = String(v).replace('%', '').trim();
+            if (!s) return null;
+            const n = parseFloat(s);
+            return isFinite(n) ? n : null;
+        }
+
+        function outlierOddsType(row) {
+            return String(row['Odds Type'] || 'standard').trim().toLowerCase() || 'standard';
+        }
+
+        function outlierGapLimits(statType) {
+            const s = String(statType || '').toLowerCase().trim();
+            if (/fantasy/.test(s)) return { abs: 2, rel: 0.15, group: 'fantasy' };
+            if (/pts\s*\+\s*rebs\s*\+\s*asts|\bpra\b|pts\s*\+\s*rebs|pts\s*\+\s*asts|points\s*\+\s*(rebounds|assists)/.test(s)) return { abs: 2, rel: 0.12, group: 'combined' };
+            if (/(pass|rush|rec(eiving)?)\s*\+.*(yd|yard)/.test(s)) return { abs: 2, rel: 0.12, group: 'combined' };
+            if (/rebs\s*\+\s*asts/.test(s)) return { abs: 1, rel: 0.20, group: 'reb-ast' };
+            if (/(offensive|defensive) rebounds?/.test(s)) return { abs: 0.5, rel: 0.25, group: 'small' };
+            if (/\brebounds?\b|\bassists?\b/.test(s) && !/goal \+ assist/.test(s)) return { abs: 1, rel: 0.20, group: 'reb-ast' };
+            if (/^(fg|field goals?|free throws?) (made|attempted)$/.test(s)) return { abs: 1, rel: 0.20, group: 'reb-ast' };
+            if (/kicking points/.test(s)) return { abs: 0.5, rel: 0.25, group: 'small' };
+            if (/longest/.test(s)) return { abs: 1.5, rel: 0.15, group: 'yards' }; // longest reception/rush/completion are yardage
+            if (/\bpoints\b/.test(s) && !/\+/.test(s)) return { abs: 1.5, rel: 0.15, group: 'points' };
+            if (/yard|yds/.test(s)) return { abs: 1.5, rel: 0.15, group: 'yards' };
+            if (/3-pt|3pt|three|steal|block|turnover|foul|dunk|double|triple|reception|target|\btd|touchdown|goal|shot|tackle|save|hit|strikeout|walk|stolen|single|rbi|\bruns?\b|attempt|completion|carr|interception|\bint\b|clearance|cross|dribble|quarter|blks|stls|pitches|strikes|balls|bases|outs|batters/.test(s)) return { abs: 0.5, rel: 0.25, group: 'small' };
+            return { abs: 1, rel: 0.20, group: 'unmapped' };
+        }
+
+        // Start time in ms, or null when the row has no usable full date+time.
+        function outlierStartMs(row, sport) {
+            const sched = String(row['Scheduled At'] || '').trim();
+            if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/.test(sched)) {
+                const t = Date.parse(sched);
+                if (!isNaN(t)) return t;
+            }
+            if (sport === 'nba' || sport === 'cbb') {
+                const iso = nbaGameStartToIso(row['Game Start Time']);
+                if (iso) return Date.parse(iso);
+                return null;
+            }
+            const dateStr = String(row['Date'] || '').trim();
+            const dm = dateStr.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})$/);
+            if (!dm) return null;
+            let clock = '';
+            let zone = '';
+            if (sport === 'nfl' || sport === 'cfb') {
+                clock = String(row['Start Time'] || '').trim();
+                zone = 'America/New_York'; // football Start Time is Eastern (1 PM / 4:25 PM NFL slots)
+            } else if (sport === 'soccer') {
+                clock = sched || String(row['Start Time (CST)'] || '').trim();
+                zone = 'America/Chicago'; // soccer "Start Time (CST)"
+            } else {
+                return null;
+            }
+            const tm = clock.match(/^(\d{1,2}):(\d{2})(?::(\d{2}))?\s*(AM|PM)?$/i);
+            if (!tm) return null;
+            let hh = +tm[1];
+            const ap = (tm[4] || '').toUpperCase();
+            if (ap === 'PM' && hh < 12) hh += 12;
+            if (ap === 'AM' && hh === 12) hh = 0;
+            try {
+                return Date.parse(zonedWallTimeToIso(+dm[3], +dm[1], +dm[2], hh, +tm[2], +(tm[3] || 0), zone));
+            } catch (e) {
+                return null;
+            }
+        }
+
+        function outlierInjuryOut(row) {
+            const s = String(row['Injury Status'] || '').trim().toLowerCase();
+            if (!s) return false;
+            return /(^|[\s\/,-])(out|inactive|suspended)($|[\s\/,-])/.test(s);
+        }
+
+        function applyOutlierFilter(sport) {
+            const store = dataStore[sport];
+            if (!store || !Array.isArray(store.allData)) return;
+            const now = Date.now();
+            const kept = [];
+            const reasons = {};
+            const examples = {};
+            let hidden = 0, edgeUnavailable = 0, highlightOff = 0;
+            store.allData.forEach(row => {
+                const why = [];
+                const ot = outlierOddsType(row);
+                const start = outlierStartMs(row, sport);
+                if (start != null && start <= now) why.push('started');
+                if (outlierInjuryOut(row)) why.push('injury-out');
+                if (ot === 'standard') {
+                    const edge = outlierNum(row['Edge %']);
+                    const avg = outlierNum(row['Average Line']);
+                    const line = outlierNum(row['Line Score'] || row.Line);
+                    const hasAvg = avg != null && avg > 0;
+                    if (edge != null && (edge > 65 || edge < 35)) why.push('edge-extreme');
+                    if (hasAvg && line != null && line > 0) {
+                        const lim = outlierGapLimits(row['Stat Type']);
+                        const gap = Math.abs(line - avg);
+                        if (gap > lim.abs && gap / avg > lim.rel) why.push('line-gap');
+                    }
+                    if (edge != null && !hasAvg) {
+                        row._edgeRaw = row['Edge %'];
+                        row['Edge %'] = '';
+                        row._edgeUnavailable = true;
+                        edgeUnavailable++;
+                    }
+                } else if (ot === 'demon' || ot === 'goblin') {
+                    row._suppressEdgeHighlight = true;
+                    highlightOff++;
+                }
+                if (why.length) {
+                    hidden++;
+                    why.forEach(w => {
+                        reasons[w] = (reasons[w] || 0) + 1;
+                        if (!examples[w]) examples[w] = [];
+                        if (examples[w].length < 5) examples[w].push([row['Player Name'], row['Stat Type'], ot, row['Line Score'], row['Average Line'], row._edgeRaw || row['Edge %']].join(' | '));
+                    });
+                    return;
+                }
+                kept.push(row);
+            });
+            store.allData = kept;
+            outlierHidden[sport] = { hidden, reasons, edgeUnavailable, demonGoblinHighlightOff: highlightOff };
+            if (hidden || edgeUnavailable) {
+                console.info('[outliers] ' + sport.toUpperCase() + ': hid ' + hidden + ' of ' + (kept.length + hidden) + ' props ' + JSON.stringify(reasons) + '; edge unavailable (no Average Line): ' + edgeUnavailable, examples);
+            }
+        }
+
+        function edgeHighlightAllowed(row, edgeNum) {
+            return edgeNum >= 54 && !row._suppressEdgeHighlight && !row._edgeUnavailable;
+        }
+
+        function formatEdgeText(row) {
+            if (row && row._edgeUnavailable) return '\u2014';
+            return parseFloat((row && row['Edge %']) || 0).toFixed(1) + '%';
+        }
+
         function prepareSportData(sport) {
             const store = dataStore[sport];
             let data = store.allData || [];
@@ -2905,6 +3070,7 @@
             store.allData = deduped;
             data = store.allData;
             adjustIntegerLinePushProbabilities(sport);
+            applyOutlierFilter(sport);
 
             // Unique values (canonicalized)
             store.uniqueGames = [...new Set(data.map(r => r['Game Short Title'] || r.Game || '').filter(Boolean))].sort();
@@ -3752,13 +3918,13 @@
                         // Edge
                         const tdEdge = document.createElement('td');
                         const edgeNum = parseFloat(row['Edge %'] || 0);
-                        const isHigh = edgeNum >= 54;
+                        const isHigh = edgeHighlightAllowed(row, edgeNum);
                         if (isHigh) tr.classList.add('high-edge-row');
                         const ot = (row['Odds Type'] || '').toLowerCase();
                         const otLabel = ot === 'demon' ? 'Demon' : (ot === 'goblin' ? 'Goblin' : '');
                         tdEdge.innerHTML = `
                             <div class="table-edge">
-                                <span class="edge-badge ${isHigh ? 'high' : ''}">${edgeNum.toFixed(1)}%</span>
+                                <span class="edge-badge ${isHigh ? 'high' : ''}">${formatEdgeText(row)}</span>
                                 <span class="table-edge-bar"><span style="width:${Math.min(100, Math.max(8, edgeNum))}%"></span></span>
                                 ${otLabel ? `<span class="odds-pill ${ot}" style="position:static;font-size:9px;">${otLabel}</span>` : ''}
                             </div>
@@ -3924,7 +4090,7 @@
             const card = document.createElement('div');
             card.className = 'card';
 
-            const edge = parseFloat(row['Edge %'] || 0).toFixed(1) + '%';
+            const edge = formatEdgeText(row);
             const lineVal = row['Line Score'] || row.Line || '-';
             const statType = row['Stat Type'] || '';
             const playerName = row['Player Name'] || '';
@@ -3959,7 +4125,7 @@
             const dividerClass = betTagLower.includes('more') || betTagLower.includes('over') ? 'more' : (betTagLower.includes('less') || betTagLower.includes('under') ? 'less' : '');
 
             const edgeNum = parseFloat(row['Edge %'] || 0);
-            const isHigh = edgeNum >= 54;
+            const isHigh = edgeHighlightAllowed(row, edgeNum);
             if (isHigh) card.classList.add('high-edge');
             const edgeBarWidth = Math.min(100, Math.max(8, edgeNum));
             const oddsLabel = oddsType === 'demon' ? 'Demon' : (oddsType === 'goblin' ? 'Goblin' : 'Standard');
@@ -4200,8 +4366,8 @@
                     // Edge
                     const tdEdge = document.createElement('td');
                     const edgeVal = parseFloat(row['Edge %']) || 0;
-                    if (edgeVal >= 54) tr.classList.add('high-edge-row');
-                    tdEdge.innerHTML = `<div class="table-edge"><span class="edge-badge ${edgeVal >= 54 ? 'high' : ''}">${edgeVal.toFixed(1)}%</span><span class="table-edge-bar"><span style="width:${Math.min(100, Math.max(8, edgeVal))}%"></span></span></div>`;
+                    if (edgeHighlightAllowed(row, edgeVal)) tr.classList.add('high-edge-row');
+                    tdEdge.innerHTML = `<div class="table-edge"><span class="edge-badge ${edgeHighlightAllowed(row, edgeVal) ? 'high' : ''}">${formatEdgeText(row)}</span><span class="table-edge-bar"><span style="width:${Math.min(100, Math.max(8, edgeVal))}%"></span></span></div>`;
                     tdEdge.setAttribute('data-label', 'Edge');
                     tr.appendChild(tdEdge);
 
@@ -4421,13 +4587,13 @@
             }
 
             const edgeNum = parseFloat(edgeVal);
-            const edgeClass = edgeNum >= 54 ? 'high' : '';
+            const edgeClass = edgeHighlightAllowed(row, edgeNum) ? 'high' : '';
             document.getElementById('popupName').innerHTML = `
                 <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap;">
                     <span style="font-size:20px;font-weight:700;">${row['Player Name']}</span>
                     <span style="font-size:11px; color:var(--muted); background:var(--surface); padding:2px 8px; border-radius:999px; border:1px solid var(--border);">${sport.toUpperCase()}</span>
                     ${betTagHTML}
-                    <span class="edge-badge ${edgeClass}">${edgeVal}%</span>
+                    <span class="edge-badge ${edgeClass}">${row._edgeUnavailable ? '\u2014' : edgeVal + '%'}</span>
                 </div>
                 <div style="font-size:13px; color:var(--muted); margin-top:6px;">
                     ${statType} · Line <strong style="color:var(--text);">${lineVal}</strong>
@@ -4533,7 +4699,7 @@
             // Stats boxes (now with real L5 data)
             const statsBoxes = document.getElementById('statsBoxes');
             statsBoxes.innerHTML = `
-                <div class="stat-box"><div class="stat-label">Edge</div><div class="stat-value" style="color:#00ffcc">${parseFloat(row['Edge %'] || 0).toFixed(1)}%</div></div>
+                <div class="stat-box"><div class="stat-label">Edge</div><div class="stat-value" style="color:#00ffcc">${row._edgeUnavailable ? '\u2014' : parseFloat(row['Edge %'] || 0).toFixed(1) + '%'}</div></div>
                 <div class="stat-box"><div class="stat-label">Line</div><div class="stat-value">${row['Line Score'] || row.Line || '-'}</div></div>
                 <div class="stat-box"><div class="stat-label">L5 Avg</div><div class="stat-value">${l5Avg}</div></div>
                 <div class="stat-box"><div class="stat-label">L5 Hit</div><div class="stat-value">${l5HitPct ? l5HitPct + '%' : '-'}</div></div>
@@ -4567,7 +4733,7 @@
                     const sb = document.getElementById('statsBoxes');
                     if (sb) {
                         sb.innerHTML = `
-                            <div class="stat-box"><div class="stat-label">Edge</div><div class="stat-value" style="color:#00ffcc">${parseFloat(row['Edge %'] || 0).toFixed(1)}%</div></div>
+                            <div class="stat-box"><div class="stat-label">Edge</div><div class="stat-value" style="color:#00ffcc">${row._edgeUnavailable ? '\u2014' : parseFloat(row['Edge %'] || 0).toFixed(1) + '%'}</div></div>
                             <div class="stat-box"><div class="stat-label">Line</div><div class="stat-value">${row['Line Score'] || row.Line || '-'}</div></div>
                             <div class="stat-box"><div class="stat-label">L5 Avg</div><div class="stat-value">${newL5Avg}</div></div>
                             <div class="stat-box"><div class="stat-label">L5 Hit</div><div class="stat-value">${newL5HitPct ? newL5HitPct + '%' : '-'}</div></div>
@@ -5712,7 +5878,7 @@
                     let oddsDisplay = oddsType;
                     if (oddsType === 'demon') oddsDisplay = 'Demon 👿';
                     if (oddsType === 'goblin') oddsDisplay = 'Goblin 👺';
-                    h += `<tr style="cursor:pointer" onclick="document.getElementById('playerPopup').style.display='none';document.getElementById('overlay').style.display='none';showPlayerPopupFromList('${o['Player Name']}', '${o['Stat Type']}', '${sport}')"><td>${o['Stat Type']}</td><td>${o['Line Score']}</td><td>${parseFloat(o['Edge %']||0).toFixed(1)}%</td><td>${o['Bet Tag'] || ''}</td><td>${oddsDisplay}</td></tr>`;
+                    h += `<tr style="cursor:pointer" onclick="document.getElementById('playerPopup').style.display='none';document.getElementById('overlay').style.display='none';showPlayerPopupFromList('${o['Player Name']}', '${o['Stat Type']}', '${sport}')"><td>${o['Stat Type']}</td><td>${o['Line Score']}</td><td>${formatEdgeText(o)}</td><td>${o['Bet Tag'] || ''}</td><td>${oddsDisplay}</td></tr>`;
                 });
                 h += `</tbody></table></div>`;
                 content.innerHTML = h;
